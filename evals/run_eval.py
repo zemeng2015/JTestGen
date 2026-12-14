@@ -49,6 +49,8 @@ def main() -> int:
             result["exit_code"] != 0
             or result["status"] != eval_case["expected_status"]
             or result["repair_attempts"] != eval_case["expected_repair_attempts"]
+            or result["generated_tests_executed"] <= 0
+            or result["final_tests_executed"] <= 0
         ):
             failures += 1
 
@@ -73,6 +75,7 @@ def run_case(maven_command: str, eval_case: dict[str, object]) -> dict[str, obje
             target_class="com.example.Calculator",
             test_suffix="GeneratedTest",
             maven_command=maven_command,
+            strict_verification=True,
         )
         workflow = TestGenerationWorkflow(
             config=config,
@@ -90,6 +93,8 @@ def run_case(maven_command: str, eval_case: dict[str, object]) -> dict[str, obje
             "baseline_class_line_coverage": report["baseline_class_line_coverage"],
             "final_class_line_coverage": report["final_class_line_coverage"],
             "repair_attempts": report["repair_attempts"],
+            "generated_tests_executed": report["generated_tests_executed"],
+            "final_tests_executed": report["final_tests_executed"],
         }
 
 
