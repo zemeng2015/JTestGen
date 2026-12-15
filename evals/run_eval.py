@@ -9,6 +9,12 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
+FINAL_METRIC_KEYS = (
+    "final_class_line_coverage",
+    "final_project_line_coverage",
+    "class_line_coverage_delta",
+    "project_line_coverage_delta",
+)
 
 
 EVALS = [
@@ -26,6 +32,14 @@ EVALS = [
         "expected_status": "success",
         "expected_repair_attempts": 1,
     },
+    {
+        "name": "tiny-final-jacoco-missing",
+        "fixture": "tiny-maven-project",
+        "responses": "tiny-maven-project-responses.json",
+        "expected_status": "final_coverage_invalid",
+        "expected_repair_attempts": 0,
+        "remove_final_jacoco": True,
+    },
 ]
 
 
@@ -35,40 +49,61 @@ def main() -> int:
     args = parser.parse_args()
 
     sys.path.insert(0, str(SRC))
-    from javatestgen.config import RunConfig
-    from javatestgen.generator import FileGenerator
-    from javatestgen.runner import MavenRunner
-    from javatestgen.workflow import TestGenerationWorkflow
 
     results = []
     failures = 0
     for eval_case in EVALS:
         result = run_case(args.maven_command, eval_case)
         results.append(result)
-        if (
-            result["exit_code"] != 0
-            or result["status"] != eval_case["expected_status"]
-            or result["repair_attempts"] != eval_case["expected_repair_attempts"]
-            or result["generated_tests_executed"] <= 0
-            or result["final_tests_executed"] <= 0
-        ):
+        if not matches_expectations(eval_case, result):
             failures += 1
 
     print(json.dumps({"failures": failures, "results": results}, indent=2, sort_keys=True))
     return 1 if failures else 0
 
 
+def matches_expectations(eval_case: dict[str, object], result: dict[str, object]) -> bool:
+    rejected = bool(eval_case.get("remove_final_jacoco"))
+    return (
+        result["exit_code"] == (1 if rejected else 0)
+        and result["status"] == eval_case["expected_status"]
+        and result["repair_attempts"] == eval_case["expected_repair_attempts"]
+        and result["generated_tests_executed"] > 0
+        and result["final_tests_executed"] > 0
+        and result["baseline_verified"] is True
+        and result["final_jacoco_removed"] is rejected
+        and result["final_verified"] is not rejected
+        and result["final_metrics_recorded"] == (0 if rejected else len(FINAL_METRIC_KEYS))
+        and result["patch_output_written"] is not rejected
+        and result["patch_artifact_written"] is not rejected
+    )
+
+
 def run_case(maven_command: str, eval_case: dict[str, object]) -> dict[str, object]:
     from javatestgen.config import RunConfig
     from javatestgen.generator import FileGenerator
-    from javatestgen.runner import MavenRunner
+    from javatestgen.runner import CommandResult, MavenRunner
     from javatestgen.workflow import TestGenerationWorkflow
+
+    class EvalMavenRunner(MavenRunner):
+        verify_calls = 0
+        final_jacoco_removed = False
+
+        def verify(self) -> CommandResult:
+            self.verify_calls += 1
+            result = super().verify()
+            if self.verify_calls == 2 and result.ok and eval_case.get("remove_final_jacoco"):
+                # Fail the fixture if Maven didn't produce fresh XML to remove.
+                config.jacoco_xml.unlink()
+                self.final_jacoco_removed = True
+            return result
 
     fixture = REPO_ROOT / "evals" / "fixtures" / str(eval_case["fixture"])
     responses = REPO_ROOT / "evals" / "fixtures" / str(eval_case["responses"])
     with tempfile.TemporaryDirectory() as temp_dir:
         project = Path(temp_dir) / str(eval_case["fixture"])
         shutil.copytree(fixture, project)
+        patch_output = Path(temp_dir) / "generated.patch"
         config = RunConfig(
             project=project,
             target_coverage=0.50,
@@ -76,11 +111,13 @@ def run_case(maven_command: str, eval_case: dict[str, object]) -> dict[str, obje
             test_suffix="GeneratedTest",
             maven_command=maven_command,
             strict_verification=True,
+            patch_output=patch_output,
         )
+        runner = EvalMavenRunner(project, maven_command=maven_command)
         workflow = TestGenerationWorkflow(
             config=config,
             generator=FileGenerator.from_file(responses),
-            runner=MavenRunner(project, maven_command=maven_command),
+            runner=runner,
         )
         exit_code = workflow.run()
         report_path = max((project / ".jtestgen" / "runs").glob("*/report.json"))
@@ -95,6 +132,12 @@ def run_case(maven_command: str, eval_case: dict[str, object]) -> dict[str, obje
             "repair_attempts": report["repair_attempts"],
             "generated_tests_executed": report["generated_tests_executed"],
             "final_tests_executed": report["final_tests_executed"],
+            "baseline_verified": report["baseline_verified"],
+            "final_verified": report["final_verified"],
+            "final_jacoco_removed": runner.final_jacoco_removed,
+            "final_metrics_recorded": sum(report.get(key) is not None for key in FINAL_METRIC_KEYS),
+            "patch_output_written": patch_output.exists(),
+            "patch_artifact_written": report_path.with_name("generated.patch").exists(),
         }
 
 
