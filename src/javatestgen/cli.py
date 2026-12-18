@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sys
 from pathlib import Path
 
 from .config import RunConfig
-from .coverage import parse_class_coverages
+from .coverage import CoverageEvidenceError, parse_class_coverages, read_coverage_evidence
 from .generator import OpenAICompatibleGenerator
 from .java_source import discover_java_classes
 from .runner import MavenRunner
@@ -38,6 +39,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extra Maven argument for baseline verify. Repeat as needed, for example --verify-arg=-DskipITs.",
     )
     scan.add_argument("--skip-verify", action="store_true", help="Use an existing JaCoCo XML report instead of running Maven verify.")
+    scan.add_argument("--json", action="store_true", help="Emit a small JSON summary of an existing report (requires --skip-verify).")
 
     run = subparsers.add_parser("run", help="Run generation, coverage, and repair loop.")
     run.add_argument("project", type=Path, help="Path to the target Maven Java project.")
@@ -174,6 +176,8 @@ def run_scan(args: argparse.Namespace) -> int:
         maven_command=args.maven_command,
         verify_args=tuple(args.verify_arg),
     )
+    if getattr(args, "json", False):
+        return _scan_json(config, top=args.top, skip_verify=args.skip_verify)
     if not (config.project / "pom.xml").exists():
         print(f"Expected a Maven pom.xml in: {config.project}")
         return 1
@@ -205,6 +209,45 @@ def run_scan(args: argparse.Namespace) -> int:
             f"{coverage.line_ratio:.2%} | {coverage.line_missed} | {coverage.line_covered} |"
         )
     return 0
+
+
+def _scan_json(config: RunConfig, *, top: int, skip_verify: bool) -> int:
+    """Summarize coverage evidence supplied by a trusted CI caller."""
+    def emit(status, exit_code, *, matched=0, targets=()):
+        print(json.dumps({
+            "schema_version": 1,
+            "status": status,
+            "matched_classes": matched,
+            "targets": list(targets),
+        }))
+        return exit_code
+
+    if not skip_verify or top < 1 or not (config.project / "pom.xml").is_file():
+        return emit("invalid_input", 1)
+    try:
+        _, coverages = read_coverage_evidence(config.jacoco_xml)
+    except CoverageEvidenceError:
+        return emit("invalid_report", 1)
+
+    try:
+        classes = discover_java_classes(config.main_source_root, config.class_glob)
+    except (OSError, ValueError):
+        return emit("invalid_sources", 1)
+    identities = {(item.qualified_name, item.source_path.name) for item in classes}
+    matched = [
+        c for c in coverages
+        if c.total_lines > 0 and (c.qualified_name, c.source_file) in identities
+    ]
+    if not matched:
+        return emit("no_matching_coverage", 1)
+    ranked = rank_target_candidates(build_target_candidates(classes, matched), limit=top)
+    targets = [
+        {"class": item.java_class.qualified_name,
+         "missed_lines": item.coverage.line_missed,
+         "covered_lines": item.coverage.line_covered}
+        for item in ranked
+    ]
+    return emit("targets_found" if targets else "no_targets", 0, matched=len(matched), targets=targets)
 
 
 def _check(name: str, ok: bool, detail: str, required: bool = True) -> tuple[str, str, str]:

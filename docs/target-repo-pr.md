@@ -38,8 +38,9 @@ and an appropriately isolated environment.
   strictly improve, project coverage cannot regress, all checks must pass.
 - Default suffix is `JTestGenTest`; choose another `--test-suffix` if it collides
   with an existing test. Existing test files are not overwritten by this mode.
-- No external dependency is added. Existing `run`, `scan` and `doctor` retain
-  their behavior; `run` also accepts `--generator` and `--jacoco`.
+- No external dependency is added. `run` also accepts `--generator` and `--jacoco`
+  and requires valid measured coverage before reporting success. `scan` and
+  `doctor` retain their existing behavior.
 
 ## Evidence and publication gates
 
@@ -87,6 +88,16 @@ Contribution mode clears only the known JaCoCo XML/exec evidence files before
 baseline and final checks, matching Surefire reports before each generated-test
 check, and Surefire reports before final verification. It requires fresh,
 non-skipped executed test cases, including the generated class in the final suite.
+Both `run` and `contribute` require readable JaCoCo XML with one nonempty project
+LINE counter and positive measured LINE counts for each selected target. Missing,
+malformed, or invalid coverage fails with `baseline_coverage_invalid` or
+`final_coverage_invalid`; absent evidence is never reported as 100% coverage.
+Target identity must match the full class name, not just a shared source filename.
+Contribution mode also requires identical project line totals and class identities/
+line totals between baseline and final checks, so a changed measurement scope
+cannot masquerade as coverage improvement. Classes may share source lines, so the
+class counts are not summed to validate the project counter. The deterministic
+Maven eval exercises strict verification, including fresh executed-test evidence.
 Symlink/junction paths are rejected before artifact writes and cleanup. The actual
 Git commit's tree and blob bytes are validated before push so hooks or clean
 filters cannot silently publish a different file than the verified candidate.

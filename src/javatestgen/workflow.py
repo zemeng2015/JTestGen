@@ -8,14 +8,14 @@ from pathlib import Path
 
 from .config import RunConfig
 from .context import build_prompt_context
-from .coverage import ClassCoverage, parse_class_coverages, parse_jacoco_xml
+from .coverage import ClassCoverage, CoverageEvidenceError, read_coverage_evidence, require_comparable_coverage
 from .generator import GenerationError, OpenAICompatibleGenerator
-from .java_source import JavaClass, discover_java_classes, find_java_class, find_java_class_by_name
+from .java_source import JavaClass, discover_java_classes, find_java_class_by_name
 from .prompting import GENERATION_PROMPT_VERSION, REPAIR_PROMPT_VERSION, build_initial_request, build_repair_request
 from .reporting import RunArtifacts
 from .path_safety import require_project_path
 from .runner import MavenRunner
-from .targeting import build_target_candidates, pick_target_candidate, rank_target_candidates
+from .targeting import build_target_candidates, rank_target_candidates
 
 
 class TestGenerationWorkflow:
@@ -62,10 +62,12 @@ class TestGenerationWorkflow:
             self._finish(status="baseline_failed", started=started)
             return 1
 
+        try:
+            baseline_summary, baseline_coverages = read_coverage_evidence(self.config.jacoco_xml)
+            selected_targets = self._select_target_classes(classes, baseline_coverages)
+        except CoverageEvidenceError as exc:
+            return self._coverage_failure("baseline", exc, started)
         self.artifacts.update(baseline_verified=True)
-        baseline_summary = parse_jacoco_xml(self.config.jacoco_xml)
-        baseline_coverages = parse_class_coverages(self.config.jacoco_xml)
-        selected_targets = self._select_target_classes(classes, baseline_coverages)
         if not selected_targets:
             print(f"No coverable class found in {self.config.jacoco_xml}")
             self._finish(status="no_coverable_class", started=started)
@@ -114,12 +116,16 @@ class TestGenerationWorkflow:
                 self._finish(status="final_evidence_missing", started=started)
                 return 1
             self.artifacts.update(final_tests_executed=count)
+        try:
+            final_summary, final_coverages = read_coverage_evidence(self.config.jacoco_xml)
+            final_targets = [self._find_class_coverage(java_class, final_coverages) for java_class, _ in processed]
+            if self.config.strict_verification:
+                require_comparable_coverage(baseline_summary, baseline_coverages, final_summary, final_coverages)
+        except CoverageEvidenceError as exc:
+            return self._coverage_failure("final", exc, started)
         self.artifacts.update(final_verified=True)
-        final_summary = parse_jacoco_xml(self.config.jacoco_xml)
-        final_coverages = parse_class_coverages(self.config.jacoco_xml)
-        first_final_coverage = self._find_class_coverage(first_class, final_coverages)
-        for java_class, class_coverage in processed:
-            final_class_coverage = self._find_class_coverage(java_class, final_coverages)
+        first_final_coverage = final_targets[0]
+        for (java_class, class_coverage), final_class_coverage in zip(processed, final_targets):
             print_generation_report(
                 java_class=java_class,
                 before=class_coverage,
@@ -154,6 +160,13 @@ class TestGenerationWorkflow:
             duration_seconds=round(time.monotonic() - started, 3),
         )
 
+    def _coverage_failure(self, stage: str, error: CoverageEvidenceError, started: float) -> int:
+        message = f"{stage.capitalize()} coverage evidence is invalid: {error}"
+        print(message)
+        self.artifacts.add_error(message)
+        self._finish(status=f"{stage}_coverage_invalid", started=started)
+        return 1
+
     def _select_target_classes(
         self,
         classes: list[JavaClass],
@@ -165,10 +178,13 @@ class TestGenerationWorkflow:
                 raise ValueError(f"--target-class was not found under {self.config.main_source_root}: {self.config.target_class}")
             return [(java_class, self._find_class_coverage(java_class, coverages))]
 
-        candidates = rank_target_candidates(build_target_candidates(classes, coverages), limit=self.config.max_targets)
-        if not candidates:
-            candidate = pick_target_candidate(build_target_candidates(classes, coverages))
-            return [] if candidate is None else [(candidate.java_class, candidate.coverage)]
+        # Source filenames alone can match another package or a nested class.
+        # Only claim coverage for the exact top-level class being generated.
+        candidates = rank_target_candidates(
+            [candidate for candidate in build_target_candidates(classes, coverages)
+             if candidate.java_class.qualified_name == candidate.coverage.qualified_name],
+            limit=self.config.max_targets,
+        )
         return [(candidate.java_class, candidate.coverage) for candidate in candidates]
 
     def _find_class_coverage(
@@ -177,15 +193,9 @@ class TestGenerationWorkflow:
         coverages: list[ClassCoverage],
     ) -> ClassCoverage:
         for coverage in coverages:
-            if find_java_class([java_class], coverage.qualified_name, coverage.source_file):
+            if coverage.qualified_name == java_class.qualified_name and coverage.total_lines > 0:
                 return coverage
-        return ClassCoverage(
-            qualified_name=java_class.qualified_name,
-            package=java_class.package,
-            source_file=java_class.source_path.name,
-            line_covered=0,
-            line_missed=0,
-        )
+        raise CoverageEvidenceError(f"JaCoCo has no measured LINE coverage for {java_class.qualified_name}.")
 
     def _process_class(self, java_class: JavaClass, coverage: ClassCoverage, artifact_prefix: str = "") -> Path | None:
         test_class_name = f"{java_class.type_name}{self.config.test_suffix}"

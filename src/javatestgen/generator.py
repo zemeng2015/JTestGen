@@ -54,11 +54,26 @@ class OpenAICompatibleGenerator:
             raise GenerationError(f"Generation request failed: HTTP {exc.code}: {detail}") from exc
         except OSError as exc:
             raise GenerationError(f"Generation request failed: {exc}") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise GenerationError("Generation response was not valid UTF-8 JSON.") from None
 
         try:
-            return body["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as exc:
-            raise GenerationError(f"Unexpected generation response: {body}") from exc
+            choice = body["choices"][0]
+            message = choice["message"]
+            finish_reason = choice.get("finish_reason")
+            if message.get("refusal") or finish_reason == "content_filter":
+                raise GenerationError("Generation response was refused or filtered.")
+            if finish_reason == "length":
+                raise GenerationError("Generation response was truncated before completion.")
+            if finish_reason in ("tool_calls", "function_call"):
+                raise GenerationError("Generation response requested a tool instead of returning test source.")
+            content = message["content"]
+        except (AttributeError, KeyError, IndexError, TypeError):
+            raise GenerationError("Generation response is missing a chat message.") from None
+
+        if not isinstance(content, str) or not content.strip():
+            raise GenerationError("Generation response did not contain non-empty text.")
+        return content
 
 
 class FileGenerator:
