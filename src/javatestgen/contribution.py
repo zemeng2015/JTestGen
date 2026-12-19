@@ -248,13 +248,20 @@ def publish(manifest_path: Path) -> int:
         # Filter fork ownership explicitly so another user's identically named
         # branch cannot be mistaken for this contribution.
         candidates = json.loads(command(["gh", "pr", "list", "--repo", repository, "--head", manifest["branch"],
-                                        "--state", "all", "--limit", "1000", "--json", "url,state,headRefOid,headRepositoryOwner"], project))
+                                        "--state", "all", "--limit", "1000", "--json",
+                                        "url,state,headRefOid,headRepositoryOwner,baseRefName,isDraft"], project))
         existing = [candidate for candidate in candidates
                     if (candidate.get("headRepositoryOwner") or {}).get("login", "").casefold() == login.casefold()]
         if existing:
+            if len(existing) != 1:
+                raise ContributionError("Multiple existing PRs match the fork branch; refusing to select one.")
             match = existing[0]
             if match["state"] != "OPEN" or match["headRefOid"] != manifest.get("commit_sha"):
                 raise ContributionError("Existing PR is closed or has a different commit; refusing a duplicate.")
+            if match.get("baseRefName") != manifest["base_branch"]:
+                raise ContributionError("Existing PR targets a different base; refusing to record success.")
+            if match.get("isDraft") is not True:
+                raise ContributionError("Existing PR is not a draft; refusing to record success.")
             manifest.update(status="published", pr_url=match["url"])
             manifest.pop("publish_error", None)
             save(manifest_path, manifest)

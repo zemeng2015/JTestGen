@@ -112,13 +112,15 @@ class ContributionTests(unittest.TestCase):
                 return "contributor"
             if argv[:3] == ["gh", "pr", "list"]:
                 self.assertEqual(argv[argv.index("--head") + 1], self.manifest["branch"])
-                self.assertIn("headRepositoryOwner", argv[argv.index("--json") + 1])
+                fields = argv[argv.index("--json") + 1].split(",")
+                self.assertTrue({"headRepositoryOwner", "baseRefName", "isDraft"}.issubset(fields))
                 unrelated = dict(url="https://github.com/example/project/pull/999", state="OPEN",
                                  headRefOid="unrelated", headRepositoryOwner=dict(login="another-fork-owner"))
                 if created:
                     sha = command(["git", "rev-parse", "HEAD"], self.repo)
                     return json.dumps([unrelated, dict(url="https://github.com/example/project/pull/1", state="OPEN", headRefOid=sha,
-                                                       headRepositoryOwner=dict(login="CONTRIBUTOR"))])
+                                                       headRepositoryOwner=dict(login="CONTRIBUTOR"),
+                                                       baseRefName="main", isDraft=True)])
                 return json.dumps([unrelated])
             if argv[:3] == ["gh", "repo", "fork"]:
                 self.assertEqual(argv, ["gh", "repo", "fork", "example/project", "--clone=false"])
@@ -144,6 +146,43 @@ class ContributionTests(unittest.TestCase):
         receipt = json.loads(self.manifest_path.read_text())
         self.assertEqual(receipt["status"], "published")
         self.assertNotIn("publish_error", receipt)
+
+    def test_retry_refuses_changed_draft_or_base_without_remote_mutation(self):
+        command(["git", "switch", "-c", self.manifest["branch"]], self.repo)
+        command(["git", "add", self.relative], self.repo)
+        command(["git", "commit", "-m", "verified tests"], self.repo)
+        sha = command(["git", "rev-parse", "HEAD"], self.repo)
+        receipt = dict(self.manifest, commit_sha=sha, status="publishing")
+        candidate = dict(url="https://github.com/example/project/pull/1", state="OPEN",
+                         headRefOid=sha, headRepositoryOwner=dict(login="contributor"),
+                         baseRefName="main", isDraft=True)
+        cases = [
+            ([dict(candidate, isDraft=False)], "not a draft"),
+            ([dict(candidate, isDraft=None)], "not a draft"),
+            ([dict(candidate, baseRefName="release")], "different base"),
+            ([candidate, dict(candidate, url="https://github.com/example/project/pull/2")],
+             "Multiple existing PRs"),
+        ]
+        for matches, diagnostic in cases:
+            with self.subTest(diagnostic=diagnostic, matches=matches):
+                save(self.manifest_path, receipt)
+
+                def fake(argv, cwd):
+                    if argv[:3] == ["gh", "api", "user"]:
+                        return "contributor"
+                    if argv[:3] == ["gh", "pr", "list"]:
+                        return json.dumps(matches)
+                    self.assertNotIn(argv[:3], (["gh", "pr", "create"], ["gh", "repo", "fork"]))
+                    self.assertNotEqual(argv[:2], ["git", "push"])
+                    return command(argv, cwd)
+
+                with patch("javatestgen.contribution.command", side_effect=fake):
+                    with self.assertRaisesRegex(ContributionError, diagnostic):
+                        publish(self.manifest_path)
+                saved = json.loads(self.manifest_path.read_text())
+                self.assertEqual(saved["status"], "publishing")
+                self.assertNotIn("pr_url", saved)
+                self.assertIn(diagnostic, saved["publish_error"])
 
     def test_unsafe_module_rejected_before_clone(self):
         with self.assertRaises(ContributionError):
