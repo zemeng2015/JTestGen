@@ -154,7 +154,11 @@ $env:OPENAI_API_KEY="..."
 java-testgen run C:\path\to\java-project --target-coverage 0.80 --max-repairs 3
 ```
 
-By default, the CLI calls `https://api.openai.com/v1/chat/completions` with `gpt-4o-mini`. You can override:
+By default, the CLI calls `https://api.openai.com/v1/chat/completions` with `gpt-6-luna` and reasoning effort set to `none`. If you set a custom endpoint, its existing request settings and default model are unchanged; set `OPENAI_MODEL` to a model your provider supports. `--model` takes precedence over `OPENAI_MODEL`.
+
+OpenAI [retires `gpt-4o-mini` on January 14, 2027](https://developers.openai.com/api/docs/deprecations). Remove or update an explicit `gpt-4o-mini` override when using OpenAI's API; the new default does not replace explicit selections.
+
+You can override:
 
 ```powershell
 $env:OPENAI_BASE_URL="https://your-compatible-endpoint/v1"
