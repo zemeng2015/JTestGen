@@ -18,11 +18,17 @@ class GenerationRequest:
     user_prompt: str
 
 
+OPENAI_API_BASE = "https://api.openai.com/v1"
+OPENAI_DEFAULT_MODEL = "gpt-6-luna"
+COMPATIBLE_DEFAULT_MODEL = "gpt-4o-mini"
+
+
 class OpenAICompatibleGenerator:
     def __init__(self, model_override: str | None = None) -> None:
-        self.base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+        self.base_url = os.getenv("OPENAI_BASE_URL", OPENAI_API_BASE).rstrip("/")
         self.api_key = os.getenv("OPENAI_API_KEY")
-        self.model = model_override or os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+        default_model = OPENAI_DEFAULT_MODEL if self.base_url == OPENAI_API_BASE else COMPATIBLE_DEFAULT_MODEL
+        self.model = model_override or os.getenv("OPENAI_MODEL") or default_model
 
     def generate(self, request: GenerationRequest) -> str:
         if not self.api_key:
@@ -30,12 +36,15 @@ class OpenAICompatibleGenerator:
 
         payload = {
             "model": self.model,
-            "temperature": 0.2,
             "messages": [
                 {"role": "system", "content": request.system_prompt},
                 {"role": "user", "content": request.user_prompt},
             ],
         }
+        if self.base_url == OPENAI_API_BASE and self.model == OPENAI_DEFAULT_MODEL:
+            payload["reasoning_effort"] = "none"
+        else:
+            payload["temperature"] = 0.2
         data = json.dumps(payload).encode("utf-8")
         http_request = urllib.request.Request(
             f"{self.base_url}/chat/completions",

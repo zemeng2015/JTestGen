@@ -44,7 +44,7 @@ java-testgen scan C:\tmp\jackson-core --top 5 --verify-arg=-DskipITs
 Optional model override:
 
 ```powershell
-$env:OPENAI_MODEL="gpt-4o-mini"
+$env:OPENAI_MODEL="gpt-6-luna"
 ```
 
 ## Run
